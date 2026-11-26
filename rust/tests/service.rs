@@ -82,6 +82,9 @@ async fn session_status_and_courses() {
 #[tokio::test]
 async fn briefing_combines_todo_and_announcements() {
     let server = MockServer::start().await;
+    let now = chrono::Utc::now();
+    let due = (now + chrono::Duration::days(2)).to_rfc3339();
+    let posted = (now - chrono::Duration::days(1)).to_rfc3339();
     Mock::given(method("GET"))
         .and(path("/api/v1/courses"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
@@ -94,7 +97,7 @@ async fn briefing_combines_todo_and_announcements() {
         .and(path("/api/v1/users/self/todo"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {"type": "submitting", "course_id": "1", "context_name": "Algorithms",
-             "assignment": {"id": "10", "name": "Problem Set 4", "due_at": "2026-11-20T14:59:00Z"}}
+             "assignment": {"id": "10", "name": "Problem Set 4", "due_at": due}}
         ])))
         .mount(&server)
         .await;
@@ -103,7 +106,7 @@ async fn briefing_combines_todo_and_announcements() {
             .and(path("/api/v1/announcements"))
             .and(query_param("context_codes[]", format!("course_{course}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"id": 100, "title": format!("Notice {course}"), "posted_at": "2026-11-11T09:00:00Z"}
+                {"id": 100, "title": format!("Notice {course}"), "posted_at": posted}
             ])))
             .expect(1)
             .mount(&server)
@@ -390,6 +393,14 @@ async fn submission_uses_http_upload_and_verifies_readback() {
         Some(directory.path().to_path_buf()),
         true,
     );
+    Mock::given(method("GET"))
+        .and(path("/courses/1/assignments/2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("<form id='submit_online_upload_form'></form>", "text/html"),
+        )
+        .mount(&server)
+        .await;
     let plan = service
         .prepare_submission(1, 2, &[file.to_string_lossy().to_string()])
         .await

@@ -50,6 +50,8 @@ struct SubmissionPlan {
     course_id: u32,
     assignment_id: u32,
     assignment_name: String,
+    browser_submission_url: String,
+    originality_pledge: Option<String>,
     user_id: u64,
     files: Vec<FileFingerprint>,
     previous_attempt: Option<i64>,
@@ -2289,6 +2291,77 @@ impl EClassService {
         assignment_id: u32,
         files: &[String],
     ) -> Result<Value, EclassError> {
+        match self
+            .prepare_submission_plan(course_id, assignment_id, files)
+            .await
+        {
+            Err(error)
+                if is_session_expired(&error)
+                    || matches!(error, EclassError::NoSession | EclassError::NoProfile) =>
+            {
+                self.browser_submission_handoff(course_id, assignment_id, files, &error)
+            }
+            result => result,
+        }
+    }
+
+    fn browser_submission_handoff(
+        &self,
+        course_id: u32,
+        assignment_id: u32,
+        files: &[String],
+        error: &EclassError,
+    ) -> Result<Value, EclassError> {
+        let files = files
+            .iter()
+            .map(|file| {
+                let path = std::path::absolute(expand_home(Path::new(file)))?;
+                let metadata = std::fs::metadata(&path)
+                    .ok()
+                    .filter(std::fs::Metadata::is_file);
+                Ok(json!({
+                    "path": path.to_string_lossy(),
+                    "name": path.file_name().unwrap_or_default().to_string_lossy(),
+                    "available": metadata.is_some(),
+                    "size": metadata.map(|metadata| metadata.len()),
+                }))
+            })
+            .collect::<Result<Vec<Value>, EclassError>>()?;
+        Ok(json!({
+            "state": "browser_required",
+            "ready": false,
+            "course_id": course_id,
+            "assignment_id": assignment_id,
+            "browser_submission_url": self.browser_submission_url(course_id, assignment_id)?,
+            "files": files,
+            "reason": {"code": error.code(), "message": error.to_string()},
+            "next_action": "Open browser_submission_url, verify the assignment and existing submission, then use the available files in the browser.",
+        }))
+    }
+
+    fn browser_submission_url(
+        &self,
+        course_id: u32,
+        assignment_id: u32,
+    ) -> Result<String, EclassError> {
+        Ok(self
+            .transport
+            .base()
+            .join(&format!(
+                "/courses/{course_id}/assignments/{assignment_id}#submit"
+            ))?
+            .to_string())
+    }
+
+    async fn prepare_submission_plan(
+        &self,
+        course_id: u32,
+        assignment_id: u32,
+        files: &[String],
+    ) -> Result<Value, EclassError> {
+        if !self.transport.has_session() {
+            return Err(EclassError::NoSession);
+        }
         let assignment = self.assignment(course_id, assignment_id).await?;
         let status = self.session_status().await?;
         let user_id = status
@@ -2348,14 +2421,6 @@ impl EClassService {
         {
             problems.push("Group submissions require a separately verified workflow".to_string());
         }
-        if assignment.get("turnitin_enabled").and_then(Value::as_bool) == Some(true)
-            || assignment.get("vericite_enabled").and_then(Value::as_bool) == Some(true)
-        {
-            problems.push(
-                "External originality agreement requires a separately verified workflow"
-                    .to_string(),
-            );
-        }
         let attempts = assignment
             .get("allowed_attempts")
             .and_then(Value::as_i64)
@@ -2368,6 +2433,28 @@ impl EClassService {
             || manifest.iter().map(|file| file.size).sum::<u64>() > 20 * 1024 * 1024
         {
             problems.push("Submission limit: 10 files and 20 MiB total".to_string());
+        }
+        let form_path = format!("/courses/{course_id}/assignments/{assignment_id}");
+        let browser_submission_url = self.browser_submission_url(course_id, assignment_id)?;
+        let mut originality_pledge = None;
+        if problems.is_empty() {
+            let external_review = ["turnitin_enabled", "vericite_enabled"]
+                .iter()
+                .any(|key| assignment.get(key).and_then(Value::as_bool) == Some(true));
+            match self.get(&form_path, false, true).await {
+                Ok(body) => {
+                    match submission_pledge(body.as_str().unwrap_or_default(), external_review) {
+                        Ok(pledge) => originality_pledge = pledge.map(str::to_string),
+                        Err(reason) => problems.push(reason.to_string()),
+                    }
+                }
+                Err(EclassError::Http(403 | 404)) => {
+                    problems.push(
+                        "Verify the file upload form in the browser before submitting".to_string(),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         let now = Utc::now();
         let mut plans = self.plans.lock().await;
@@ -2385,6 +2472,8 @@ impl EClassService {
                 .and_then(Value::as_str)
                 .unwrap_or("Assignment")
                 .to_string(),
+            browser_submission_url,
+            originality_pledge,
             user_id,
             files: manifest,
             previous_attempt,
@@ -2409,6 +2498,17 @@ impl EClassService {
         plan_id: &str,
         confirmation: &str,
     ) -> Result<Value, EclassError> {
+        self.submit_assignment_with_pledge(plan_id, confirmation, None)
+            .await
+    }
+
+    /// Submit with the exact originality statement expressly accepted by the user.
+    pub async fn submit_assignment_with_pledge(
+        &self,
+        plan_id: &str,
+        confirmation: &str,
+        originality_pledge: Option<&str>,
+    ) -> Result<Value, EclassError> {
         let _guard = self.submission_lock.lock().await;
         if !self.enable_submission {
             return Err(EclassError::BrowserOnly(
@@ -2432,6 +2532,11 @@ impl EClassService {
                 "confirmation must exactly match SUBMIT followed by the assignment ID",
             ));
         }
+        if plan.originality_pledge.as_deref() != originality_pledge {
+            return Err(EclassError::BrowserOnly(
+                "use the exact originality_pledge from the plan only after the user explicitly accepts it",
+            ));
+        }
         if plan.expires_at < Utc::now() {
             return Err(EclassError::BrowserOnly("preparation plan expired"));
         }
@@ -2448,15 +2553,23 @@ impl EClassService {
             .iter()
             .map(|file| file.path.clone())
             .collect::<Vec<_>>();
+        self.invalidate().await;
         let fresh = self
             .prepare_submission(plan.course_id, plan.assignment_id, &paths)
             .await?;
+        if fresh.get("state").and_then(Value::as_str) == Some("browser_required") {
+            return Ok(fresh);
+        }
+        if let Some(id) = fresh.get("plan_id").and_then(Value::as_str) {
+            self.plans.lock().await.remove(id);
+        }
         let fresh_files = fresh.get("files").cloned().unwrap_or(Value::Null);
         let fresh_ready = fresh.get("ready").and_then(Value::as_bool) == Some(true);
         let fresh_user = fresh.get("user_id").and_then(Value::as_u64);
         let fresh_attempt = fresh.get("previous_attempt").and_then(Value::as_i64);
         let fresh_submitted = fresh.get("previous_submitted_at").and_then(Value::as_str);
         if !fresh_ready
+            || fresh.get("originality_pledge").and_then(Value::as_str) != originality_pledge
             || fresh_files != serde_json::to_value(&plan.files)?
             || fresh_user != Some(plan.user_id)
             || fresh_attempt != plan.previous_attempt
@@ -2487,7 +2600,12 @@ impl EClassService {
         }
         let result = self
             .transport
-            .submit_files(plan.course_id, plan.assignment_id, &payload)
+            .submit_files_with_pledge(
+                plan.course_id,
+                plan.assignment_id,
+                &payload,
+                originality_pledge.is_some(),
+            )
             .await;
         let result = match result {
             Ok(result) => result,
@@ -2518,7 +2636,8 @@ impl EClassService {
                     .collect()
             })
             .unwrap_or_default();
-        if !expected.iter().all(|id| actual.contains(id))
+        if expected.len() != plan.files.len()
+            || !expected.iter().all(|id| actual.contains(id))
             || stored.get("submitted_at").is_none_or(Value::is_null)
         {
             if let Some(stored_plan) = self.plans.lock().await.get_mut(plan_id) {
@@ -2532,6 +2651,46 @@ impl EClassService {
             stored_plan.state = "verified".to_string();
         }
         Ok(json!({"state": "verified", "submission": stored}))
+    }
+}
+
+// Canvas renders the originality checkbox from this form marker. Accept only the
+// standalone declaration; provider terms or unexpected forms stay in the browser.
+fn submission_pledge(
+    html: &str,
+    external_review: bool,
+) -> Result<Option<&'static str>, &'static str> {
+    const MANUAL: &str = "Open browser_submission_url to review the file upload form and any originality or provider agreement";
+    const KO: &str = "이 과제 제출은 내 자신의 독창적인 작업입니다.";
+    const EN: &str = "This assignment submission is my own, original work.";
+    let form_selector =
+        scraper::Selector::parse("form#submit_online_upload_form").map_err(|_| MANUAL)?;
+    let pledge_selector =
+        scraper::Selector::parse("#turnitin_pledge_container_online_upload").map_err(|_| MANUAL)?;
+    let timestamp_selector = scraper::Selector::parse(
+        "input[type='hidden'][name='submission[eula_agreement_timestamp]']",
+    )
+    .map_err(|_| MANUAL)?;
+    let document = scraper::Html::parse_document(html);
+    let form = document.select(&form_selector).next().ok_or(MANUAL)?;
+    let Some(marker) = form.select(&pledge_selector).next() else {
+        return if external_review {
+            Err(MANUAL)
+        } else {
+            Ok(None)
+        };
+    };
+    if marker
+        .attr("data-eulaurl")
+        .is_none_or(|url| !url.trim().is_empty())
+        || form.select(&timestamp_selector).next().is_none()
+    {
+        return Err(MANUAL);
+    }
+    match marker.attr("data-pledge").map(str::trim) {
+        Some(KO) => Ok(Some(KO)),
+        Some(EN) => Ok(Some(EN)),
+        _ => Err(MANUAL),
     }
 }
 

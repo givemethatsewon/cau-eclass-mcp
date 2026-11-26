@@ -377,7 +377,11 @@ async fn call_tool(
         }
         "submit_assignment" => {
             service
-                .submit_assignment(&arg_str(args, "plan_id")?, &arg_str(args, "confirmation")?)
+                .submit_assignment_with_pledge(
+                    &arg_str(args, "plan_id")?,
+                    &arg_str(args, "confirmation")?,
+                    args.get("originality_pledge").and_then(Value::as_str),
+                )
                 .await?
         }
         other => return Err(EclassError::UnknownTool(other.to_string())),
@@ -783,7 +787,7 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "prepare_submission",
-            description: "Validate local files and assignment; create a short-lived plan. No upload.",
+            description: "Validate files and the assignment form without uploading. If the Canvas session cannot be restored, return browser_required with the assignment link and local files instead of a plan.",
             input_schema: schema(
                 json!({"course_id": {"type": "integer"}, "assignment_id": {"type": "integer"}, "files": {"type": "array", "items": {"type": "string"}}}),
                 &["course_id", "assignment_id", "files"],
@@ -792,9 +796,9 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "submit_assignment",
-            description: "Actual submission. Disabled by default; requires opt-in, a ready plan and confirmation.",
+            description: "Actual submission. Requires opt-in and a ready plan. If the plan returns originality_pledge, show it to the user and pass that exact text only after they expressly accept it for this submission. If authentication fails before upload, returns browser_required.",
             input_schema: schema(
-                json!({"plan_id": {"type": "string"}, "confirmation": {"type": "string"}}),
+                json!({"plan_id": {"type": "string"}, "confirmation": {"type": "string"}, "originality_pledge": {"type": "string", "description": "Exact statement returned by prepare_submission, only after the user explicitly accepts it for this assignment and these files."}}),
                 &["plan_id", "confirmation"],
             ),
             annotations: json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true}),

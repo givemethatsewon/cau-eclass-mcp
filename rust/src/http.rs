@@ -175,7 +175,7 @@ impl HttpTransport {
     /// Whether a session file was loaded (it may still be expired).
     #[must_use]
     pub fn has_session(&self) -> bool {
-        self.has_session.load(Ordering::Relaxed)
+        self.has_session.load(Ordering::Relaxed) || self.reload_saved_session()
     }
 
     /// The saved session, cloned for read-only inspection.
@@ -345,7 +345,26 @@ impl HttpTransport {
         if !self.auto_refresh {
             return false;
         }
+        if self.reload_saved_session() {
+            self.cache.clear().await;
+            return true;
+        }
         self.refresh().await.is_ok()
+    }
+
+    fn reload_saved_session(&self) -> bool {
+        let Ok(Some(saved)) = load_session(&self.session_file) else {
+            return false;
+        };
+        let Ok(mut current) = self.session.lock() else {
+            return false;
+        };
+        if self.has_session.load(Ordering::Relaxed) && saved.saved_at <= current.saved_at {
+            return false;
+        }
+        *current = saved;
+        self.has_session.store(true, Ordering::Relaxed);
+        true
     }
 
     async fn try_refresh_learningx(&self) -> bool {
@@ -1117,6 +1136,20 @@ impl HttpTransport {
         assignment_id: u32,
         files: &[(String, Vec<u8>, String)],
     ) -> Result<Value, EclassError> {
+        self.submit_files_with_pledge(course_id, assignment_id, files, false)
+            .await
+    }
+
+    pub(crate) async fn submit_files_with_pledge(
+        &self,
+        course_id: u32,
+        assignment_id: u32,
+        files: &[(String, Vec<u8>, String)],
+        accepted_originality_pledge: bool,
+    ) -> Result<Value, EclassError> {
+        // The Canvas form writes the confirmation time as Unix milliseconds.
+        let pledge_timestamp =
+            accepted_originality_pledge.then(|| chrono::Utc::now().timestamp_millis().to_string());
         let mut file_ids = Vec::new();
         for (name, bytes, content_type) in files {
             let ticket = self
@@ -1157,10 +1190,15 @@ impl HttpTransport {
                 .ok_or(EclassError::NotAFile)?;
             file_ids.push(id);
         }
+        let mut payload =
+            json!({"submission": {"submission_type": "online_upload", "file_ids": file_ids}});
+        if let Some(timestamp) = pledge_timestamp {
+            payload["submission"]["eula_agreement_timestamp"] = json!(timestamp);
+        }
         let submission = self
             .post_json(
                 &format!("/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions"),
-                &json!({"submission": {"submission_type": "online_upload", "file_ids": file_ids}}),
+                &payload,
             )
             .await
             .map_err(|error| EclassError::SubmissionStep {

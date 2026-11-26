@@ -386,7 +386,6 @@ pub fn read_browser_cookies(profile: &Path, browser_id: &str) -> Result<Vec<Cook
     if candidates.is_empty() {
         return Err(EclassError::BrowserProfileUnavailable);
     }
-    let mut last_error = EclassError::CookieStoreUnavailable;
     for candidate in candidates {
         #[cfg(unix)]
         let request =
@@ -421,16 +420,10 @@ pub fn read_browser_cookies(profile: &Path, browser_id: &str) -> Result<Vec<Cook
                     })
                     .collect());
             }
-            Err(error) => {
-                last_error = if error.code() == "source_inspection_failed" {
-                    EclassError::CookieStoreUnavailable
-                } else {
-                    EclassError::BrowserProfileUnavailable
-                };
-            }
+            Err(_) => continue,
         }
     }
-    Err(last_error)
+    Err(EclassError::CookieStoreUnavailable)
 }
 
 /// Wait for a user login in the dedicated Chrome profile and snapshot its cookies.

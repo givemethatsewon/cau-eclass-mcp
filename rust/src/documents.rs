@@ -329,7 +329,19 @@ fn safe_url(value: &str) -> String {
     }
     url.set_username("").ok();
     url.set_password(None).ok();
-    url.set_fragment(None);
+    // Keep the public shortcut to the CAU assignment upload form.
+    let assignment_page = matches!(
+        url.path_segments().map(|parts| parts.collect::<Vec<_>>()).as_deref(),
+        Some(["courses", course, "assignments", assignment])
+            if course.parse::<u32>().is_ok() && assignment.parse::<u32>().is_ok()
+    );
+    if url.scheme() != "https"
+        || url.host_str() != Some("eclass3.cau.ac.kr")
+        || !assignment_page
+        || url.fragment() != Some("submit")
+    {
+        url.set_fragment(None);
+    }
     url.to_string()
 }
 

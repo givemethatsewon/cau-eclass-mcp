@@ -157,12 +157,14 @@ Rust MCP에는 31개 도구가 있습니다. 조회·다운로드·제출 도구
 
 과제 제출은 Canvas HTTP 업로드로 Rust에 넣었습니다. 기본값은 꺼져 있습니다.
 
-1. `prepare_submission`이 파일 해시와 확장자, 과제 잠금, 기존 제출을 확인해 10분짜리 로컬 계획을 만듭니다. 이 단계에서는 업로드하지 않습니다.
-2. 실제 제출을 요청받았을 때만 `ECLASS_ENABLE_SUBMISSION=1`로 서버를 다시 시작합니다.
-3. 새 plan ID와 `SUBMIT <assignment_id>` 확인 문자열을 넣어 `submit_assignment`를 호출합니다.
-4. 업로드 티켓을 받습니다. 쿠키와 인증 헤더 없이 multipart로 올린 뒤 제출 POST와 readback 검증을 거칩니다.
+1. `prepare_submission`이 파일 해시, 허용 확장자, 제출 가능 여부와 파일 업로드 양식을 확인합니다. 응답에는 10분간 사용할 수 있는 plan ID와 `browser_submission_url`이 들어 있습니다.
+2. 응답에 `originality_pledge`가 있으면 해당 과제와 파일을 지정해 문구를 사용자에게 보여 주세요. 사용자가 명시적으로 동의한 경우에만 제출 요청에 문구를 그대로 전달합니다. 외부 도구 약관이 있거나 양식을 확인할 수 없으면 `browser_submission_url`에서 확인합니다.
+3. 실제 제출을 요청받았을 때 `ECLASS_ENABLE_SUBMISSION=1`로 서버를 시작합니다. `submit_assignment`에 plan ID와 `SUBMIT <assignment_id>`를 넣고, 해당하는 경우에만 `originality_pledge`도 넣습니다.
+4. 도구가 파일과 과제 상태를 다시 확인한 뒤 업로드하고, 새 제출의 첨부 파일 ID를 조회해 검증합니다. 결과가 불명확하면 `get_submission`으로 확인합니다.
 
-합성 wiremock 테스트는 통과했지만 실제 계정으로는 아직 제출해 보지 않았습니다. 결과가 불명확하면 자동으로 재시도하지 않습니다. 그룹 과제, 외부 originality 과제, 파일당 10 MiB 또는 전체 20 MiB를 넘는 제출은 막습니다.
+과제 조회나 업로드 전 재확인에서 Canvas 세션 복구가 실패하면 `state: "browser_required"`와 `ready: false`를 반환합니다. `browser_submission_url`로 과제를 열고, `files`에 표시된 파일명, 절대 경로, 로컬에서 확인한 사용 가능 여부를 참고해 이어갈 수 있습니다. 이미 업로드 요청을 시작한 뒤 오류가 발생했다면 먼저 `get_submission`으로 제출 상태를 확인합니다.
+
+그룹 과제와 파일 10개 또는 전체 20 MiB를 넘는 제출은 지원하지 않습니다.
 
 ## 성능
 

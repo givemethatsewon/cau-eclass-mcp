@@ -214,11 +214,12 @@ impl EclassError {
             | Self::LoginRedirect
             | Self::NoSession
             | Self::NotLoggedIn
+            | Self::BrowserProfileUnavailable
             | Self::NoProfile => Some("eclass-mcp login"),
             Self::LearningxTokenMissing | Self::LearningxUnauthorized => {
                 Some("eclass-mcp auth refresh --via aside")
             }
-            Self::BrowserProfileUnavailable | Self::CookieStoreUnavailable | Self::SessionRead => {
+            Self::CookieStoreUnavailable | Self::SessionRead => {
                 Some("eclass-mcp login --no-launch")
             }
             Self::BrowserNotFound => Some("eclass-mcp login --browser-path <path>"),

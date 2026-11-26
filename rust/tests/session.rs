@@ -1,11 +1,12 @@
 use eclass_core::{
     EclassError,
-    session::{Cookie, Session, mint_learningx_token},
+    http::HttpTransport,
+    session::{Cookie, Session, mint_learningx_token, save_session},
 };
 use url::Url;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{header, method, path},
 };
 
 fn session(domain: &str) -> Session {
@@ -141,4 +142,43 @@ async fn rejects_a_missing_canvas_session() {
         .unwrap_err();
     assert!(matches!(error, EclassError::NoSession));
     assert_eq!(error.code(), "NO_SESSION");
+}
+
+#[tokio::test]
+async fn retries_canvas_with_newly_saved_session() {
+    let server = MockServer::start().await;
+    let base = Url::parse(&server.uri()).unwrap();
+    let host = base.host_str().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let session_path = directory.path().join("session.json");
+    let transport = HttpTransport::new(
+        session(host),
+        session_path.clone(),
+        base.clone(),
+        std::time::Duration::from_secs(20),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/self/profile"))
+        .and(header("cookie", "_normandy_session=synthetic"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/self/profile"))
+        .and(header("cookie", "_normandy_session=refreshed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 7})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut saved = session(host);
+    saved.cookies[0].value = "refreshed".to_string();
+    save_session(&mut saved, &session_path).unwrap();
+
+    let response = transport
+        .get("/api/v1/users/self/profile", false, false)
+        .await
+        .unwrap();
+    assert_eq!(response.body["id"], 7);
 }
